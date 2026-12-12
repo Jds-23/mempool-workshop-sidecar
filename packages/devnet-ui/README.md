@@ -53,6 +53,17 @@ bun run build                    # type-checks, then writes dist/
 time to preset the instance list. A page served over https can only call https nodes (browsers block
 mixed content), so put nodes behind TLS or serve the page over http.
 
+### Docker
+
+`Dockerfile` builds `dist/` and serves it with nginx on port 80, with single-page-app fallback.
+Build from the repo root; `VITE_EXPLORER_INSTANCES` is a build argument (default: one node at
+`http://localhost:14337/rpc`):
+
+```sh
+docker build -f packages/devnet-ui/Dockerfile -t mempool-sidecar-faest-explorer:local .
+docker run --rm -p 5173:80 mempool-sidecar-faest-explorer:local   # http://localhost:5173
+```
+
 ### Cloudflare (Workers static assets)
 
 `wrangler.jsonc` publishes `dist/` as static assets with single-page-app fallback (so `/tx/<hash>`
