@@ -307,7 +307,15 @@ export class FrameTxValidationService {
     }
     collector.pass(EXPLORER_RULES.PREFIX);
 
-    const structural = validateStructuralRules(tx, prefix);
+    const roleStakes = await this.resolveRoleStakes(tx, prefix);
+    const stakeCheckCache = new Map<string, { code: number; msg: string }>();
+    const stakedEntities = new Set<Hex>();
+    for (const info of Object.values(roleStakes)) {
+      const stake = await this.checkStakeCached(info, stakeCheckCache);
+      if (stake.code === 0) stakedEntities.add(info.addr);
+    }
+
+    const structural = validateStructuralRules(tx, prefix, stakedEntities);
     if (!structural.valid) {
       throw collector.failed(
         EXPLORER_RULES.STRUCTURE,
@@ -445,6 +453,8 @@ export class FrameTxValidationService {
       tx,
       prefix,
       lastPrefixIndex,
+      roleStakes,
+      stakeCheckCache,
       collector
     );
     return {
@@ -518,6 +528,8 @@ export class FrameTxValidationService {
     tx: FrameTransaction,
     prefix: ValidationPrefixMatch,
     lastPrefixIndex: number,
+    roleStakes: FrameTxValidationResult["roleStakes"],
+    stakeCheckCache: Map<string, { code: number; msg: string }>,
     collector: CheckCollector
   ): Promise<Omit<FrameTxValidationResult, "maxCost">> {
     let satisfiesStandardMempool = true; // false if some entity is in whitelist
@@ -579,11 +591,7 @@ export class FrameTxValidationService {
     }
     collector.pass(EXPLORER_RULES.EXECUTION);
 
-    const roleStakes = await this.resolveRoleStakes(tx, prefix);
     const hasFactory = prefix.frames.some((f) => f.role === "factory");
-    // Memoizes ReputationService.checkStake per address for the
-    // duration of this validate() call.
-    const stakeCheckCache = new Map<string, { code: number; msg: string }>();
 
     const entitySlots: { [addr: string]: Set<string> } = parseEntitySlots(
       roleStakes,

@@ -2,17 +2,13 @@ import { Frame, FRAME_MODE, APPROVE_SCOPE, ATOMIC_BATCH_FLAG, FrameTransaction, 
 import { classifyFrame, FRAME_SUBCLASS } from "@skandha/types/lib/contracts/frameModes.js";
 import { getAddress } from "viem";
 
-/**
- * EIP-8141 §Constants:
- * "Maximum amount of gas a node should expend validating signatures and
- * simulating the validation prefix."
- */
-export const MAX_VERIFY_GAS = BigInt(100_000);
+export const MAX_VERIFY_GAS_PER_ENTITY = BigInt(100_000);
+export const MAX_VERIFY_GAS_STAKED_ENTITY = BigInt(1_000_000);
 
 /**
  * EIP-8141's intrinsic cost per signature, by scheme - not stated in
  * erc-7562.md (that spec states the rule, FRA-040, that this cost counts
- * against `MAX_VERIFY_GAS`, but not the constants themselves). Taken from
+ * against the verify gas budget, but not the constants themselves). Taken from
  * ethrex's real implementation (`FrameTransaction::
  * signature_verification_cost`, crates/common/types/transaction.rs), the
  * reference this bundler validates every transaction against - not a guess.
@@ -227,9 +223,10 @@ export type StructuralRulesResult = { valid: true } | { valid: false; reason: st
  *   3. (target half) self_verify/only_verify must target tx.sender, either
  *      explicitly or via a null target.
  *   5. No frame in the validation prefix may have ATOMIC_BATCH_FLAG set.
- *   6. sum(limits.execution) over the prefix + intrinsic signature-validation
- *      cost <= MAX_VERIFY_GAS; sum(limits.state) over the prefix <=
- *      MAX_VERIFY_STATE_GAS.
+ *   6. ERC-8421 BUDGET-010: sum(limits.execution) per entity, plus the
+ *      intrinsic signature-validation cost for tx.sender, <=
+ *      MAX_VERIFY_GAS_PER_ENTITY (MAX_VERIFY_GAS_STAKED_ENTITY if staked);
+ *      sum(limits.state) over the prefix <= MAX_VERIFY_STATE_GAS.
  *   8. There must not be a VERIFY frame after the validation prefix.
  *
  * Items 3, 5 and 6 are checked over `tx.frames[0..lastPrefixIndex]` (the
@@ -247,15 +244,21 @@ export type StructuralRulesResult = { valid: true } | { valid: false; reason: st
  * rejection condition on the transaction's validity — it doesn't reject
  * anything, so it is intentionally not implemented here.
  */
-export function validateStructuralRules(tx: FrameTransaction, prefix: ValidationPrefixMatch): StructuralRulesResult {
+export function validateStructuralRules(
+  tx: FrameTransaction,
+  prefix: ValidationPrefixMatch,
+  stakedEntities: Set<`0x${string}`>
+): StructuralRulesResult {
   const prefixFrameIndices = prefix.frames.map((f) => f.frameIndex);
   const lastPrefixIndex = Math.max(...prefixFrameIndices);
 
   // Items 3 (target half), 5 and 6 all scan the same full-prefix range
   // tx.frames[0..lastPrefixIndex], including any leading expiry_verify
   // frame skipped by recognizeValidationPrefix (see rationale above).
-  let executionSum = BigInt(0);
   let stateSum = BigInt(0);
+  const entityExecutionSums = new Map<`0x${string}`, bigint>([
+    [resolvedTarget(null, tx.sender), signatureVerificationCost(tx)],
+  ]);
   for (let i = 0; i <= lastPrefixIndex; i++) {
     const frame = tx.frames[i];
 
@@ -275,21 +278,21 @@ export function validateStructuralRules(tx: FrameTransaction, prefix: Validation
       return { valid: false, reason: `frame ${i} in validation prefix has ATOMIC_BATCH_FLAG set` };
     }
 
-    executionSum += frame.limits.execution;
+    const entityAddr = resolvedTarget(frame.target, tx.sender);
+    entityExecutionSums.set(entityAddr, (entityExecutionSums.get(entityAddr) ?? BigInt(0)) + frame.limits.execution);
     stateSum += frame.limits.state;
   }
 
-  // Item 6 (FRA-040): the sum of the validation prefix's `limits.execution`,
-  // PLUS the intrinsic cost of validating tx.signatures, MUST NOT exceed
-  // MAX_VERIFY_GAS - see SIGNATURE_VERIFICATION_GAS_COST for where that
-  // per-scheme cost comes from.
-  const sigCost = signatureVerificationCost(tx);
-  const totalVerifyGas = executionSum + sigCost;
-  if (totalVerifyGas > MAX_VERIFY_GAS) {
-    return {
-      valid: false,
-      reason: `validation prefix execution gas sum ${executionSum} + signature-verification cost ${sigCost} = ${totalVerifyGas} exceeds MAX_VERIFY_GAS ${MAX_VERIFY_GAS}`,
-    };
+  for (const [entityAddr, executionSum] of entityExecutionSums) {
+    const staked = stakedEntities.has(entityAddr);
+    const maxVerifyGas = staked ? MAX_VERIFY_GAS_STAKED_ENTITY : MAX_VERIFY_GAS_PER_ENTITY;
+    if (executionSum > maxVerifyGas) {
+      const limitName = staked ? "MAX_VERIFY_GAS_STAKED_ENTITY" : "MAX_VERIFY_GAS_PER_ENTITY";
+      return {
+        valid: false,
+        reason: `${staked ? "staked" : "unstaked"} entity ${entityAddr} validation gas sum ${executionSum} exceeds ${limitName} ${maxVerifyGas}`,
+      };
+    }
   }
   if (stateSum > MAX_VERIFY_STATE_GAS) {
     return {
